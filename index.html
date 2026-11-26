@@ -651,7 +651,8 @@
       <p>Each takes the shortest path to its own <b>glowing pellet</b> around every body on a
       round board of 437 cells, treats the others' pellets as walls, and grows a step after it
       eats. Out of room or at full length it fades out and a new game fades in. The pellet keeps
-      its glow until the bar has covered it.</p>
+      its glow until the bar has covered it, and the board quietens behind the weather and the
+      meeting card, as the cluster map does.</p>
     </article>
     <article>
       <span class="k">3 &middot; Moon &middot; Crescent</span>
@@ -695,8 +696,8 @@
     <article>
       <span class="k">8 &middot; Defrag &middot; Clusters</span>
       <h3>The Windows&nbsp;95 cluster map</h3>
-      <p>520 clusters being defragmented &mdash; read, carried and written one at a time &mdash;
-      then used for a while, files deleted and written into the gaps, and defragmented again,
+      <p>520 clusters being defragmented &mdash; each gap filled by the largest stretch that fits it,
+      read, carried and written whole &mdash; then used for a while, files deleted and written into the gaps, and defragmented again,
       forever. The disk stays between a third and two thirds full, and the cells behind the
       weather and the meeting card quieten so the type stays crisp.</p>
     </article>
@@ -1316,13 +1317,13 @@ const stillRedWatch = new Map(), stillRedAsked = new Set();
 const inProgress = (list, now) => list.filter(i => !isQuiet(i) && i.s <= now && now < i.e);
 function stillRedDue(watch, list, now, asked){
   if (inProgress(list, now).length || desiredStage(list, now) !== A_OFF) return null;
+  /* only the latest to have ended: a later red supersedes an earlier meeting (2026-11-10) */
   let best = null;
-  for (const [id, w] of watch){
-    if (asked.has(id)) continue;
-    const since = (now - w.end) / 60;
-    if (since >= STILL_RED_AFTER && since < STILL_RED_GIVE_UP && (best === null || w.end > watch.get(best).end)) best = id;
-  }
-  return best;
+  for (const [id, w] of watch)
+    if (w.end <= now && (best === null || w.end > watch.get(best).end)) best = id;
+  if (best === null || asked.has(best)) return null;
+  const since = (now - watch.get(best).end) / 60;
+  return since >= STILL_RED_AFTER && since < STILL_RED_GIVE_UP ? best : null;
 }
 function stepStillRed(list, now){
   for (const [id, w] of stillRedWatch) if (now - w.end > 7200){ stillRedWatch.delete(id); stillRedAsked.delete(id); }
@@ -2492,6 +2493,9 @@ function drawTopo(ctx, S, t, ink){
      - the disk kept between a third and two thirds full, a free likelier
        the fuller it is (greeble_defrag.USAGE); unbounded it silts up;
      - half speed: the disk is stepped at t * 0.5;
+     - a move carries a whole stretch: the first gap filled by the largest
+       run of used blocks after it that fits, else the front of the largest;
+       ties to the one farther back (greeble_defrag.pick_stretch, 2026-11-03);
      - the cluster being read crossfades into its highlight, so nothing
        is left behind at take-off;
      - the "recently moved" fill fades in over 0.35 s, then follows the heat;
@@ -2512,12 +2516,30 @@ function clMakeDisk(seed, N){
   return {N, blocks, shown: Float32Array.from(blocks, b => b >= 0 ? 1 : 0), heat: new Float32Array(N),
           r, file, op: null, phase: "defrag", churn: 0, lastT: null, lo, hi};
 }
+/* the largest run of used blocks after the gap that fits it, else the
+   front of the largest; ties to the one farther back - [src, len] */
+function clPickStretch(B, f, gap){
+  let best = null, big = null;
+  for (let i = f + gap; i < B.length;){
+    if (B[i] < 0){ i++; continue; }
+    let j = i; while (j < B.length && B[j] >= 0) j++;
+    const L = j - i;
+    if (L <= gap && (!best || L >= best[1])) best = [i, L];
+    if (!big || L >= big[1]) big = [i, L];
+    i = j;
+  }
+  return best || [big[0], gap];
+}
 function clNextOp(D, t0){
   const B = D.blocks, N = D.N;
   if (D.phase === "defrag"){
     let f = 0; while (f < N && B[f] >= 0) f++;
     let g = N - 1; while (g >= 0 && B[g] < 0) g--;
-    if (f < g) return {kind:"move", src: g, dst: f, len: 1, t0, dur: 1.4};
+    if (f < g){
+      let gap = 0; while (f + gap < N && B[f + gap] < 0) gap++;
+      const [src, len] = clPickStretch(B, f, gap);
+      return {kind:"move", src, dst: f, len, t0, dur: Math.min(2.4, 1.4 + .1 * (len - 1))};
+    }
     D.phase = "churn"; D.churn = 0;
   }
   if (D.churn++ > 60){ D.phase = "defrag"; return {kind:"pause", t0, dur: 3}; }
@@ -2613,18 +2635,23 @@ function drawClusters(ctx, S, t, ink){
   outl.forEach((path, b) => { ctx.strokeStyle = ice(CL.OUTLINE * ((b + .5) / NB) * k); ctx.stroke(path); });
   fills.forEach((path, b) => { ctx.fillStyle = cyan(CL.HEAT * ((b + .5) / NB) * k); ctx.fill(path); });
   if (o.kind === "move"){
-    const [sx, sy] = S.cells[o.src], [dx, dy] = S.cells[o.dst], q = easeIOcl(clamp01((p - CL.READ_END) / (CL.WRITE_START - CL.READ_END)));
+    /* each block of the stretch travels from its own cell to its own */
+    const q = easeIOcl(clamp01((p - CL.READ_END) / (CL.WRITE_START - CL.READ_END)));
     const ga = p < CL.READ_END ? p / CL.READ_END : p > CL.WRITE_START ? (1 - p) / (1 - CL.WRITE_START) : 1;
-    const gx = Math.round(sx + (dx - sx) * q + CL.INSET), gy = Math.round(sy + (dy - sy) * q + CL.INSET);
-    const mx = gx + CL.CELL / 2, my = gy + CL.CELL / 2;
-    let qf = 1;
-    for (const [x0, y0, x1, y1] of clTextBoxes()){
-      const ddx = Math.max(x0 - CL.QPAD - mx, mx - x1 - CL.QPAD, 0), ddy = Math.max(y0 - CL.QPAD - my, my - y1 - CL.QPAD, 0);
-      qf = Math.min(qf, 1 - (1 - CL.QFLOOR) * clamp01(1 - Math.hypot(ddx, ddy) / CL.QFEATHER));
+    const boxes = clTextBoxes();
+    for (let j = 0; j < o.len; j++){
+      const [sx, sy] = S.cells[o.src + j], [dx, dy] = S.cells[o.dst + j];
+      const gx = Math.round(sx + (dx - sx) * q + CL.INSET), gy = Math.round(sy + (dy - sy) * q + CL.INSET);
+      const mx = gx + CL.CELL / 2, my = gy + CL.CELL / 2;
+      let qf = 1;
+      for (const [x0, y0, x1, y1] of boxes){
+        const ddx = Math.max(x0 - CL.QPAD - mx, mx - x1 - CL.QPAD, 0), ddy = Math.max(y0 - CL.QPAD - my, my - y1 - CL.QPAD, 0);
+        qf = Math.min(qf, 1 - (1 - CL.QFLOOR) * clamp01(1 - Math.hypot(ddx, ddy) / CL.QFEATHER));
+      }
+      const a = clamp01(CL.GHOST * ga * k * qf);
+      ctx.strokeStyle = cyan(a); ctx.strokeRect(gx + .5, gy + .5, CL.CELL - 1, CL.CELL - 1);
+      ctx.strokeStyle = cyan(a * .6); ctx.strokeRect(gx + 1.5, gy + 1.5, CL.CELL - 3, CL.CELL - 3);
     }
-    const a = clamp01(CL.GHOST * ga * k * qf);
-    ctx.strokeStyle = cyan(a); ctx.strokeRect(gx + .5, gy + .5, CL.CELL - 1, CL.CELL - 1);
-    ctx.strokeStyle = cyan(a * .6); ctx.strokeRect(gx + 1.5, gy + 1.5, CL.CELL - 3, CL.CELL - 3);
   }
   return used;
 }
@@ -3307,6 +3334,37 @@ window.setBgSpeed = sp => {
   if (current) current.warp = {e0: artClock - current.t0, s0: bgStyleTime(current), sp};
   bgSpeed = sp;
 };
+/* Snake quiet behind the type, as Clusters (2026-11-03;
+   greeble_render.quiet_field): everything Snake drew fades to 0.33 near the
+   strip's and the card's text, back to full over 70 px. Here an erase by a
+   mask whose alpha is 1 - quiet, rebuilt only when the text moves; the panel
+   fades a glow by its pellet's quiet, here per pixel - too small to see. */
+const snQ = {key: null, canvas: null};
+function snakeQuiet(ctx){
+  const boxes = clTextBoxes(), key = boxes.map(b => b.map(Math.round).join(",")).join("|");
+  if (key !== snQ.key){
+    snQ.key = key;
+    if (!boxes.length) snQ.canvas = null;
+    else {
+      const c = snQ.canvas || Object.assign(document.createElement("canvas"), {width: 800, height: 800});
+      const g = c.getContext("2d"), img = g.createImageData(800, 800), d = img.data;
+      for (const [x0, y0, x1, y1] of boxes.map(b => b.map(Math.round))){
+        const lo = v => Math.max(0, Math.floor(v - CL.QPAD - CL.QFEATHER)), hi = v => Math.min(800, Math.ceil(v + CL.QPAD + CL.QFEATHER) + 1);
+        for (let y = lo(y0); y < hi(y1); y++) for (let x = lo(x0); x < hi(x1); x++){
+          const mx = x + .5, my = y + .5;
+          const dx = Math.max(x0 - CL.QPAD - mx, mx - x1 - CL.QPAD, 0), dy = Math.max(y0 - CL.QPAD - my, my - y1 - CL.QPAD, 0);
+          const a = Math.round(255 * (1 - CL.QFLOOR) * clamp01(1 - Math.hypot(dx, dy) / CL.QFEATHER)), k = (y * 800 + x) * 4 + 3;
+          if (a > d[k]) d[k] = a;
+        }
+      }
+      g.putImageData(img, 0, 0);
+      snQ.canvas = c;
+    }
+  }
+  if (!snQ.canvas) return;
+  ctx.save(); ctx.globalAlpha = 1; ctx.globalCompositeOperation = "destination-out";
+  ctx.drawImage(snQ.canvas, 0, 0); ctx.restore();
+}
 function drawBackground(now, fade){
   bgx.clearRect(0, 0, 800, 800);
   if (fade <= 0.001) { drawnCount = 0; return; }
@@ -3318,7 +3376,10 @@ function drawBackground(now, fade){
   else if (current.name === "board") drawnCount = drawBoard(bgx, current.B, t, ink);
   else if (current.name === "topo") drawnCount = drawTopo(bgx, current.T, t, ink);
   else if (current.name === "clusters") drawnCount = drawClusters(bgx, current.C, t, ink);
-  else if (FACE_OF[current.name]){ FACE[FACE_OF[current.name]].draw(bgx, current.F, t, ink); drawnCount = "—"; }
+  else if (FACE_OF[current.name]){
+    FACE[FACE_OF[current.name]].draw(bgx, current.F, t, ink); drawnCount = "—";
+    if (current.name === "snake") snakeQuiet(bgx);
+  }
   else {
     const frac = lifeAdvance(current.L, t);
     drawnCount = drawLife(bgx, current.L, frac, ink);
@@ -5345,10 +5406,29 @@ const faceOnly = () => !!busyDay;
 const alertSource = real => automationOff() ? null
   : busyDay ? busyDay.filter(i => !dismissed.has(i.id)) : real;
 
+/* the days most US employers close, as health.us_holidays (2026-11-26): the
+   fixed ones as observed - a Saturday's the Friday before, a Sunday's the Monday after */
+function usHoliday(d){
+  const y = d.getFullYear(), key = (m, day) => m * 100 + day;
+  const nth = (m, wd, n) => {          // the nth weekday (Sunday 0) of month m, n -1 the last
+    if (n > 0) { const f = new Date(y, m, 1).getDay(); return 1 + (wd - f + 7) % 7 + 7 * (n - 1); }
+    const last = new Date(y, m + 1, 0); return last.getDate() - (last.getDay() - wd + 7) % 7;
+  };
+  const observed = (yy, m, day) => {
+    const t = new Date(yy, m, day), wd = t.getDay();
+    if (wd === 6) t.setDate(day - 1); else if (wd === 0) t.setDate(day + 1);
+    return t;
+  };
+  const thanks = nth(10, 4, 4);
+  const days = new Set([key(4, nth(4, 1, -1)), key(8, nth(8, 1, 1)), key(10, thanks), key(10, thanks + 1)]);
+  for (const t of [observed(y, 0, 1), observed(y, 6, 4), observed(y, 11, 25), observed(y + 1, 0, 1)])
+    if (t.getFullYear() === y) days.add(key(t.getMonth(), t.getDate()));
+  return days.has(key(d.getMonth(), d.getDate()));
+}
 /* the system, as health reads it */
 function inHours(){
   const d = simDate(), h = d.getHours() + d.getMinutes() / 60;
-  return d.getDay() >= 1 && d.getDay() <= 5 && h >= 8 && h < 18;
+  return d.getDay() >= 1 && d.getDay() <= 5 && !usHoliday(d) && h >= 8 && h < 18;
 }
 /* the feeds as shown (round 27, as the panel's shown_feed_health): stale only
    past the panel's thresholds, or the STALE fake - the calendar 25 minutes old
