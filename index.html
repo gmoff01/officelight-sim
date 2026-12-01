@@ -4585,7 +4585,7 @@ function rows(H, inHours){
     wifi: [H.wifi_dbm < -75 ? "bad" : H.wifi_dbm < -67 ? "warn" : "ok", true],
     links: [
       [H.light.answering || inHours ? "LIGHT" : "LIGHT · OFF HOURS",
-       H.light.answering ? H.light.mode + " · LINK " + (dbg.radio === "weak" ? 62 : 99) + "%" : "NOT ANSWERING",
+       H.light.answering ? H.light.mode + " · CH " + RADIO.ch + " · LINK " + (dbg.radio === "weak" ? 62 : 99) + "%" : "NOT ANSWERING",
        H.light.answering && dbg.radio === "weak" ? "warn" : lightTone, inHours],
       remoteRow(H),
       ["CALENDAR", ago(H.calendar.age), H.calendar.ok ? "ok" : "warn", true],
@@ -4684,7 +4684,7 @@ W19.LAYOUTS.B.pick = (y, st) => y > 272 ? KEY[wx.tab] : null;
 const sc = {name: "today", sun: "markers"};
 /* every fake, at its real value */
 const REAL = {alert: "off", day: "real", net: "real", stale: "real", health: "real", prompt: "off",
-              fc: "live", walert: "none", air: "real", printer: "live", printer2: "live", printer3: "live", batt: "real", radio: "real", bg: "rotation", bgspeed: "real", pointer: "off"};
+              fc: "live", walert: "none", air: "real", printer: "live", printer2: "live", printer3: "live", batt: "real", radio: "real", bg: "rotation", bgspeed: "real", pointer: "off", radiomove: "real"};
 const dbg = Object.assign({}, REAL);
 const AIR = () => dbg.air === "smoky" ? AQI_SMOKY : AQI_CAPTURED;
 let LIVE_ALERT = null;
@@ -5126,6 +5126,7 @@ const DEBUG_PAGES = {
     ["CHECKS", null, [["wdtest", "WATCHDOG", 3], ["align", "ALIGN", -3], ["phantom", "PHANTOM", 0],
                       ["badreply", "BAD REPLY", 0]]]]],
   "-4": ["DEBUG · THE BACKGROUND", null],
+  "-5": ["DEBUG · THE RADIO", null],
 };
 const ROW_Y0 = 290, ROW_PITCH = 66, PILL_H = 34, PILL_GAP = 8, PILL_FONT = "16px " + MONO;
 const DBG_VIEW = [272, 600], DBG_BAR_X = 630, DBG_SCROLL = {};   /* the rows' window, and each page's scroll */
@@ -5141,21 +5142,74 @@ function bgRows(){
   rows.push(["POINTER", "pointer", [["off", "OFF", 0], ["demo", "DEMO", 0]]]);
   return rows;
 }
+/* DEBUG · THE RADIO (round 32): what Dashboard.radio_view shows, and the
+   dispatcher's scan, move and fall-back, timed as on the panel - SCAN 3 s,
+   a move answered at the next poll, MOVE FAILS ten seconds away (the light
+   not answering, the dial OFF) then BACK ON. The light here keeps no channel
+   of its own; the scan's figures are the emulated radio's, jittered. */
+const RADIO = {ch: 76, rate: 0, scan: null, scanUntil: 0, moving: null, last: null};
+const R_CANDS = [76, 82, 80, 24, 30, 36, 44, 50], R_RATES = ["1 MBPS", "250 KBPS"];
+const R_SCAN = {76: 6.0, 82: 0.0, 80: 1.4, 24: 0.0, 30: 0.2, 36: 0.0, 44: 0.0, 50: 0.0};
+const R_FOLLOW = 10, R_ANSWER = 0.8;
+function radioStep(){
+  const t = performance.now() / 1000, R = RADIO;
+  if (R.scanUntil && t >= R.scanUntil){
+    R.scanUntil = 0;
+    const pct = {};
+    R_CANDS.forEach(c => { pct[c] = Math.max(0, Math.round((R_SCAN[c] + (Math.random() - .3) * 1.2) * 10) / 10); });
+    R.scan = {at: simNow(), pct};
+  }
+  const m = R.moving;
+  if (m && t - m.at >= (m.fails ? R_FOLLOW : R_ANSWER)){
+    R.moving = null;
+    if (!m.fails){ R.ch = m.to[0]; R.rate = m.to[1]; }
+    R.last = {ok: !m.fails, back: m.back, at: t};
+  }
+}
+function radioAway(){ radioStep(); return !!(RADIO.moving && RADIO.moving.fails); }
+function radioBusy(){ radioStep(); return RADIO.scanUntil ? "SCANNING" : RADIO.moving ? "MOVING" : null; }
+function radioAction(v){
+  const R = RADIO, t = performance.now() / 1000;
+  if (radioBusy()) return;
+  if (v === "rscan"){ R.scanUntil = t + 3; return; }
+  const to = v === "rhome" ? [76, 0] : v.startsWith("rate") ? [R.ch, +v.slice(4)] : [+v.slice(2), R.rate];
+  if (to[0] === R.ch && to[1] === R.rate) return;
+  R.moving = {to, back: [R.ch, R.rate], at: t, fails: dbg.radiomove === "fails"};
+}
+function radioLit(v){ return v === "mv" + RADIO.ch || v === "rate" + RADIO.rate; }
+function radioDim(v){ return !!radioBusy(); }   /* everything waits on a scan or a move */
+function radioRows(){
+  radioStep();
+  const R = RADIO, t = performance.now() / 1000, busy = radioBusy();
+  const head = "ON CH " + R.ch + " · " + R_RATES[R.rate] + " · " +
+               (radioAway() ? "NOT ANSWERING" : "LINK " + (dbg.radio === "weak" ? 62 : 99) + "%");
+  const d = new Date(((R.scan || {}).at || 0) * 1000);
+  const status = R.scanUntil ? "SCANNING…" : R.moving ? "MOVING TO " + R.moving.to[0] + "…"
+    : R.last && !R.last.ok && t - R.last.at < 120 ? "MOVE FAILED · BACK ON " + R.last.back[0]
+    : R.scan ? "MOVE TO · SCANNED " + (d.getHours() % 12 || 12) + ":" + String(d.getMinutes()).padStart(2, "0")
+    : "MOVE TO · NOT SCANNED YET";
+  const pct = R.scan ? R.scan.pct : null;
+  const cs = R_CANDS.map(c => ["mv" + c, pct ? c + " · " + Math.round(pct[c]) + "%" : String(c), -5]);
+  return [[head, null, [["rscan", "SCAN", -5], ["rhome", "BACK HOME", -5]]],
+          [status, null, cs.slice(0, 4)], [null, null, cs.slice(4)],
+          ["RATE", null, [["rate0", "1 MBPS", -5], ["rate1", "250 KBPS", -5]]],
+          ["FAKE", "radiomove", [["real", "REAL", -5], ["fails", "MOVE FAILS", -5]]]];
+}
 function pills(g, opts, cy, key, page, rects, ri){
   const ws = opts.map(([, t]) => width(g, t, PILL_FONT, 1.5) + 28);
   let x = 400 - (ws.reduce((u, v) => u + v, 0) + PILL_GAP * (ws.length - 1)) / 2;
   opts.forEach(([v, t, to], i) => {
-    const on = key ? dbg[key] === v : false, w = ws[i];
+    const on = key ? dbg[key] === v : page == -5 && radioLit(v), dim = !on && page == -5 && radioDim(v), w = ws[i];
     g.fillStyle = on ? C.cyan : "rgba(10,21,36,.82)";
     g.beginPath(); g.roundRect(x, cy, w, PILL_H, 9); g.fill();
     if (!on){ g.strokeStyle = v === "clear" ? C.amber : C.line2; g.lineWidth = 1.2; g.beginPath(); g.roundRect(x, cy, w, PILL_H, 9); g.stroke(); }
-    T(g, t, x + w / 2, cy + 23, PILL_FONT, on ? C.void : v === "clear" ? C.amber : C.ice, "center", 1.5);
+    T(g, t, x + w / 2, cy + 23, PILL_FONT, on ? C.void : v === "clear" ? C.amber : dim ? C.steel : C.ice, "center", 1.5);
     rects.push([x, cy, w, PILL_H, ri, i]);
     x += w + PILL_GAP;
   });
 }
 function drawDebug(g, page){
-  const [title, rows0] = DEBUG_PAGES[page], rows = rows0 || bgRows(), rects = [];
+  const [title, rows0] = DEBUG_PAGES[page], rows = rows0 || (page == -5 ? radioRows() : bgRows()), rects = [];
   /* the title, and CLEAR ALL beside it: the same place on every page */
   const tw = width(g, title, "16px " + MONO, 3), cw = width(g, "CLEAR ALL", PILL_FONT, 1.5) + 28, gap = 22;
   const x0 = 400 - (tw + gap + cw) / 2, cx = x0 + tw + gap, cy = 226;
@@ -5209,6 +5263,7 @@ function pressDebug(page, x, y){
   if (v === "wdtest"){ if (window.simWatchdogTest) window.simWatchdogTest(); slideTo(to); return; }
   if (v === "phantom"){ if (window.simPhantom) window.simPhantom(); slideTo(0); return; }
   if (v === "badreply"){ if (window.simBadReply) window.simBadReply(); slideTo(0); return; }
+  if (page == -5 && !key){ radioAction(v); return; }
   dbg[key] = v; applyDebug();
   if (key === "air") setTab(2); else if (key === "fc") setTab(0);
   slideTo(to);
@@ -5252,7 +5307,7 @@ function drawPill(g, n, a){
 const wxc = $("wxc"), wg = wxc.getContext("2d");
 const off = document.createElement("canvas"); off.width = off.height = 1200;
 const og = off.getContext("2d");
-const TAP_SLIDE = 0.9, SNAP = 0.45, IDLE = 300, MINP = -4, MAXP = 3, DETENT = 100, TAB_SECONDS = 0.9;
+const TAP_SLIDE = 0.9, SNAP = 0.45, IDLE = 300, MINP = -5, MAXP = 3, DETENT = 100, TAB_SECONDS = 0.9;
 const P_AGENDA = 1, P_WEATHER = 2, P_HEALTH = 3;   /* right of the face, as pages.py has them */
 const SWIPE_R = 286, ZONE_CLOCK = [270, 66, 260, 100];
 const inZone = (z, x, y) => x >= z[0] && x <= z[0] + z[2] && y >= z[1] && y <= z[1] + z[3];
@@ -5594,7 +5649,7 @@ function tick(dt, t, o){
   wg.setTransform(1, 0, 0, 1, 0, 0); wg.clearRect(0, 0, 1200, 1200);
   if (Math.abs(q) > .001){
     og.setTransform(1, 0, 0, 1, 0, 0); og.clearRect(0, 0, 1200, 1200);
-    for (const pg of [-4, -3, -2, -1, 1, 2, 3]){
+    for (const pg of [-5, -4, -3, -2, -1, 1, 2, 3]){
       const dx = (pg - q) * 800;
       if (dx <= -800 || dx >= 800) continue;
       og.setTransform(DPR, 0, 0, DPR, DPR * dx, 0);
@@ -5625,7 +5680,7 @@ function tick(dt, t, o){
   wg.setTransform(1, 0, 0, 1, 0, 0);
   return q;
 }
-const NAMES = {"-4": "debug: background", "-3": "debug: health", "-2": "debug: feeds", "-1": "debug: face", 0: "face", 1: "agenda",
+const NAMES = {"-5": "debug: radio", "-4": "debug: background", "-3": "debug: health", "-2": "debug: feeds", "-1": "debug: face", 0: "face", 1: "agenda",
                2: "weather", 3: "health"};
 const state = () => (st.drag && !st.drag.band ? "dragging" : !settled() ? "sliding" : NAMES[page()]) +
   (page() === P_WEATHER ? " · " + ["24 hours", "10 days", "air"][wx.tab] : "");
@@ -5638,7 +5693,7 @@ const live = {
 };
 window.PGV = {live, down, dayFake: () => dbg.day, move, up, pageTap, faceTap, tick, visible, settled, state, faked, stripText, dateTap, feedState,
               automationOff, alertSource, close: () => slideTo(0), slideTo, cardNow: c => busyDay ? busyCard(simNow()) : dayCard || c, faceOnly, AGENDA: P_AGENDA, WEATHER: P_WEATHER,
-              locked: () => locked, closeCamera: () => closeCam, radioLost: () => dbg.radio === "lost", mix, ease, CLOCK_BOX: {x0: 270, x1: 530, y0: 66, y1: 166},
+              locked: () => locked, closeCamera: () => closeCam, radioLost: () => dbg.radio === "lost" || radioAway(), mix, ease, CLOCK_BOX: {x0: 270, x1: 530, y0: 66, y1: 166},
               inClock: (x, y) => inZone(ZONE_CLOCK, x, y)};
 resetWeather();
 
