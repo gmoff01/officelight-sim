@@ -387,7 +387,9 @@
         <p class="lmode" style="margin:14px 0 0; text-align:left">
           Network timings are compressed so they can be watched: probes run <b>3&#8239;s</b>
           apart here against 30&#8239;s on the panel, and the route wait is <b>6&#8239;s</b>
-          against 20&#8239;s.
+          against 20&#8239;s. Left alone, a dropped network <b>rejoins by itself</b> after
+          <b>20&#8239;s</b> here against 3&#8239;minutes on the panel, each failed try doubling the
+          wait; the debug pages' NETWORK&nbsp;&middot;&nbsp;AUTO shows it refused once, then back.
         </p>
       </div>
     </div>
@@ -491,7 +493,8 @@
       <h3>Only a meeting you accepted turns the light red</h3>
       <p>The parser resolves <b>your own</b> attendance and never borrows another attendee's.
       Red needs an explicit <code>PARTSTAT=ACCEPTED</code>, you as organiser, or an event of
-      yours with no guests, and a timed event. Everything else still shows on the card and
+      yours with no guests, and a timed event not set to <b>show as free</b> &mdash; so the flight
+      Google adds from a booking email stays off the door. Everything else still shows on the card and
       still gets the amber heads&#8209;up &mdash; only the physical light is held back.
       <b>Out of office</b> shows too, but never turns the light red or raises the amber.
       The light reads <b>every</b> meeting of the day, not just the one on the card, so a
@@ -3410,14 +3413,18 @@ function tickCard(dt){
 
 /* ════════════════════════════════════════════════════════════════════
    the network badge — a port of network.py. Offline is two failed probes
-   in a row; a tap runs check, rejoin wifi, wait for a route, refresh.
+   in a row; a tap runs check, rejoin wifi, wait for a route, refresh - and
+   so does the network by itself (2026-12-15), autoAfter after OFFLINE,
+   each failed try doubling the wait (seconds here, minutes on the panel).
    ════════════════════════════════════════════════════════════════════ */
-const NET = {lostAfter:2, probe:3, minStep:0.7, routeWait:6, okHold:4, rejoin:3};
+const NET = {lostAfter:2, probe:3, minStep:0.7, routeWait:6, okHold:4, rejoin:3,
+             autoAfter:20, autoMax:200, fakeAutoAfter:8};
 const NET_STEPS = ["CHECKING", "REJOINING WIFI", "WAITING FOR ROUTE", "REFRESHING"];
 const NET_COLOURS = {offline:"#ffb339", working:"#7fe3ff", ok:"#3ff0a8", failed:"#ff3b4e"};
 const NET_ZONE = {x0:222, x1:578, y0:80, y1:158};
 const net = {up:true, online:true, failures:0, nextProbe:0, step:null, stepSince:0,
-             result:null, resultAt:0, reason:"", outcome:"ok", rejoinAt:0};
+             result:null, resultAt:0, reason:"", outcome:"ok", rejoinAt:0,
+             autoAfter:NET.autoAfter, autoAt:null, tries:0};
 function setNetUp(v){
   net.up = v;
   /* the feeds fail while the network is down, and recover with it */
@@ -3428,10 +3435,13 @@ function netProbe(){
   if (net.step !== null) return;          /* the sequence owns the state */
   if (net.up){
     if (!net.online && net.result === "failed") net.result = null;
-    net.online = true; net.failures = 0;
+    net.online = true; net.failures = 0; net.tries = 0; net.autoAt = null;
   } else {
     net.failures++;
-    if (net.failures >= NET.lostAfter) net.online = false;
+    if (net.failures >= NET.lostAfter && net.online){
+      net.online = false; net.tries = 0;
+      net.autoAt = net.autoAfter == null ? null : rt() + net.autoAfter;
+    }
   }
 }
 function netEnter(i, t){ net.step = i; net.stepSince = t; }
@@ -3441,11 +3451,21 @@ function netReconnect(t){
 }
 function netFinish(ok, reason, t){
   net.step = null; net.result = ok ? "ok" : "failed"; net.resultAt = t; net.reason = reason;
-  if (ok){ net.online = true; net.failures = 0; }
+  if (ok){ net.online = true; net.failures = 0; net.tries = 0; net.autoAt = null; }
+  else if (!net.online){
+    net.tries++;
+    if (net.autoAfter != null) net.autoAt = t + Math.min(NET.autoMax, net.autoAfter * 2 ** net.tries);
+  }
+}
+/* the clock time of a moment on the page's timer, as the badge writes it */
+function netAtText(t){
+  const d = new Date((simNow() + (t - rt())) * 1000);
+  return (d.getHours() % 12 || 12) + ":" + String(d.getMinutes()).padStart(2, "0");
 }
 function tickNet(t){
   if (net.step === null){
     if (t >= net.nextProbe){ net.nextProbe = t + NET.probe; netProbe(); }
+    if (!net.online && net.autoAt !== null && t >= net.autoAt) netReconnect(t);
     return;
   }
   const held = t - net.stepSince >= NET.minStep;   /* each step stays readable */
@@ -3453,7 +3473,8 @@ function tickNet(t){
     if (net.up) netEnter(3, t);
     else { netEnter(1, t); net.rejoinAt = t + NET.rejoin; }
   } else if (net.step === 1 && held && t >= net.rejoinAt){
-    if (net.outcome === "refused") netFinish(false, "NOT AUTHORISED", t);
+    if (net.outcome === "once"){ net.outcome = "ok"; netFinish(false, "NOT AUTHORISED", t); }
+    else if (net.outcome === "refused") netFinish(false, "NOT AUTHORISED", t);
     else { if (net.outcome === "ok") setNetUp(true); netEnter(2, t); }
   } else if (net.step === 2){
     if (net.up){ if (held) netEnter(3, t); }
@@ -3473,12 +3494,13 @@ function netView(t){
     return {phase:"ok", title:"BACK ONLINE", detail:"FEEDS REFRESHED", step:null,
             since:net.resultAt, tappable:false};
   if (net.online) return null;
+  const at = net.autoAt === null ? null : netAtText(net.autoAt);
   if (net.result === "failed")
     return {phase:"failed", title:"STILL OFFLINE",
-            detail:(net.reason ? net.reason + " · " : "") + "TAP TO RETRY", step:null,
+            detail:(net.reason ? net.reason + " · " : "") + (at ? "RETRY " + at : "TAP TO RETRY"), step:null,
             since:net.resultAt, tappable:true};
-  return {phase:"offline", title:"OFFLINE", detail:"TAP TO RECONNECT", step:null,
-          since:0, tappable:true};
+  return {phase:"offline", title:"OFFLINE", detail:at ? "REJOINS " + at + " · OR TAP" : "TAP TO RECONNECT",
+          step:null, since:0, tappable:true};
 }
 const nbar = $("nbar"), nsegs = [];
 for (let i = 0; i < 4; i++){
@@ -5102,7 +5124,8 @@ const DEBUG_PAGES = {
     ["MEETING ALERT", "alert", [["off", "OFF", 0], ["yellow", "YELLOW", 0], ["red", "RED", 0]]],
     ["DAY", "day", [["real", "REAL", 0], ["empty", "EMPTY", 0], ["meeting", "MEETING", 0], ["busy", "BUSY", 1],
                     ["overlap", "OVERLAP", 0], ["evening", "EVENING", 0]]],
-    ["NETWORK", "net", [["real", "REAL", 0], ["offline", "OFFLINE", 0], ["refused", "REFUSED", 0]]],
+    ["NETWORK", "net", [["real", "REAL", 0], ["offline", "OFFLINE", 0], ["refused", "REFUSED", 0],
+                        ["auto", "AUTO", 0]]],
     /* a feed not updating, which takes the weather line's place label (round 27) */
     ["STALE", "stale", [["real", "REAL", 0], ["cal", "CALENDAR", 0], ["calnone", "NEVER", 0], ["wx", "WEATHER", 0]]],
     ["PROMPTS", null, [["prompt", "DISMISS", 0], ["stillred", "STILL RED", 0], ["call", "CALL", -1]]]]],
@@ -5350,8 +5373,13 @@ function applyDebug(){
                       start: simNow() + 25 * 60, has: true, partstat: "NEEDS-ACTION", id: "debug_meeting", busy: false};
       card = busyDay ? busyCard(simNow()) : dayCard || cardFrom(simNow());
     } else if (k === "net"){
-      if (v === "real"){ net.outcome = "ok"; setNetUp(true); net.nextProbe = rt(); }
-      else { net.outcome = v === "offline" ? "ok" : "refused"; setNetUp(false); net.nextProbe = rt(); netSeenOff = false; }
+      if (v === "real"){ net.outcome = "ok"; net.autoAfter = NET.autoAfter; setNetUp(true); net.nextProbe = rt(); }
+      else {
+        /* AUTO: rejoins by itself in seconds, refused once (2026-12-15) */
+        net.outcome = v === "offline" ? "ok" : v === "auto" ? "once" : "refused";
+        net.autoAfter = v === "auto" ? NET.fakeAutoAfter : null;
+        setNetUp(false); net.nextProbe = rt(); netSeenOff = false;
+      }
     } else if (k === "fc"){ wx.data = FC[v]; resetWeather(); }
     else if (k === "printer" && window.PRV) PRV.scenario(PRINTER[v]);
     else if (k === "printer2" && window.PRV) PRV.scenario2(v);
