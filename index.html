@@ -4606,9 +4606,12 @@ function rows(H, inHours){
     temp: [H.temp >= 80 || H.throttled & 0xF ? "bad" : H.temp >= 70 || H.throttled ? "warn" : "ok", true],
     wifi: [H.wifi_dbm < -75 ? "bad" : H.wifi_dbm < -67 ? "warn" : "ok", true],
     links: [
-      [H.light.answering || inHours ? "LIGHT" : "LIGHT · OFF HOURS",
-       H.light.answering ? H.light.mode + " · CH " + RADIO.ch + " · LINK " + (dbg.radio === "weak" ? 62 : 99) + "%" : "NOT ANSWERING",
-       H.light.answering && dbg.radio === "weak" ? "warn" : lightTone, inHours],
+      /* OFF and LED FAULT: what the custom PCB says of itself (2026-12-29) */
+      [H.light.answering && dbg.radio === "ledcut" ? "LIGHT · LED FAULT" :
+       H.light.answering && dbg.radio === "button" ? "LIGHT · BUTTON OFF" :
+       H.light.answering || inHours ? "LIGHT" : "LIGHT · OFF HOURS",
+       H.light.answering ? H.light.mode + " · CH " + RADIO.ch + " · " + (dbg.radio === "weak" ? 62 : 99) + "%" : "NOT ANSWERING",
+       H.light.answering && (dbg.radio === "weak" || dbg.radio === "ledcut") ? "warn" : lightTone, inHours],
       remoteRow(H),
       ["CALENDAR", ago(H.calendar.age), H.calendar.ok ? "ok" : "warn", true],
       ["NETWORK", H.online ? "ONLINE" : "OFFLINE", H.online ? "ok" : "bad", true],
@@ -4665,7 +4668,7 @@ function drawHealth(g, H, inHours){
   gauge(g, 400, 326, H.wifi_q / 70, r.wifi[0], H.wifi_dbm + "", "WIFI DBM");
   const b = battNow(), bt = battTone(b);
   /* plugged in, a glow behind the ring: cyan breathing while charging, steady green when full */
-  if (b.state !== "battery"){
+  if (b.state === "charging" || b.state === "full"){
     const ga = b.state === "charging" ? .3 + .7 * (.5 - .5 * Math.cos(TAU * performance.now() / 2400)) : .75;
     g.save(); g.lineCap = "round"; g.lineWidth = 6;
     g.strokeStyle = g.shadowColor = rgba(hexRGB(b.state === "charging" ? C.cyan : C.jade), ga);
@@ -4674,12 +4677,13 @@ function drawHealth(g, H, inHours){
   gauge(g, 538, 326, b.state === "charging" ? 1 : b.pct / 100, b.state === "charging" ? "info" : bt,
         b.state === "charging" ? "" : b.pct + "%", "LIGHT BATTERY");   /* charging: a full cyan ring */
   /* plugged in, it says so under the label: the percentage then is only a guess */
-  if (b.state !== "battery") T(g, b.state === "charging" ? "CHARGING" : "FULL", 538, 410, "13px " + MONO, C.jade, "center", 2);
+  if (b.state !== "battery") T(g, b.state.toUpperCase(), 538, 410, "13px " + MONO,
+                                b.state === "stopped" ? C.amber : C.jade, "center", 2);
   r.links.forEach(([k, v, tone], i) => {
     const x = i < 3 ? 182 : 418, y = 446 + (i % 3) * 44;
     dot(g, x + 5, y - 6, tone);
     T(g, k, x + 18, y - 1, "14px " + MONO, C.dim, "left", 1.5);
-    T(g, v, x + 18, y + 19, "19px " + MONO, ink(tone), "left", 1);
+    T(g, v, x + 18, y + 19, "19px " + MONO, ink(tone), "left", i === 0 ? 0 : 1);   /* the light's, closed up to clear the next column */
   });
   runs(g, r.footer.flatMap(([s, tone], i) => [[(i ? "  ·  " : "") + s, tone === "ok" ? C.dim : ink(tone)]]),
        400, 590, "15px " + MONO, 1);
@@ -4852,11 +4856,12 @@ function battNow(){
   const v = dbg.batt;
   if (v === "charging") return {state: "charging", pct: 71};
   if (v === "full") return {state: "full", pct: 100};
+  if (v === "stopped") return {state: "stopped", pct: 88};   /* the PCB's charger, its safety timer run out */
   return v === "real" ? simBattery() : {state: "battery", pct: +v, low: +v <= 15};
 }
 /* the light's own low flag, amber, since 2026-10-07 - not a percentage; a
    fake is low where the light would be, about 15% */
-const battTone = b => b.state !== "battery" ? "ok" : (b.low !== undefined ? b.low : b.pct <= 15) ? "warn" : "ok";
+const battTone = b => b.state === "stopped" ? "warn" : b.state !== "battery" ? "ok" : (b.low !== undefined ? b.low : b.pct <= 15) ? "warn" : "ok";
 const battLow = b => battTone(b) !== "ok";
 /* a battery, on its side: outline, nub, and a fill to its level */
 function battGlyph(g, x, y, w, h, frac, col, bolt){
@@ -5143,8 +5148,9 @@ const DEBUG_PAGES = {
   "-3": ["DEBUG · HEALTH", [
     ["HEALTH", "health", [["real", "REAL", 3], ["problems", "PROBLEMS", 3]]],
     ["BATTERY", "batt", [["real", "REAL", 3], ["charging", "CHARGING", 3], ["full", "FULL", 3]]],
-    [null, "batt", [["60", "60%", 0], ["14", "14%", 0], ["8", "8%", 0]]],
-    ["RADIO", "radio", [["real", "REAL", 3], ["weak", "WEAK", 3], ["lost", "LOST", 3]]],
+    [null, "batt", [["60", "60%", 0], ["14", "14%", 0], ["8", "8%", 0], ["stopped", "STOPPED", 0]]],
+    ["RADIO", "radio", [["real", "REAL", 0], ["weak", "WEAK", 0], ["lost", "LOST", 0],
+                        ["button", "OFF", 0], ["ledcut", "LED FAULT", 0]]],
     /* the light freezes on purpose; its watchdog restarts it in its mode (2026-10-08) */
     ["CHECKS", null, [["wdtest", "WATCHDOG", 3], ["align", "ALIGN", -3], ["phantom", "PHANTOM", 0],
                       ["badreply", "BAD REPLY", 0]]]]],
